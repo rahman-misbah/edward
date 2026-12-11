@@ -1,11 +1,73 @@
 # Edward
 
-A browser extension that acts as a privacy firewall for browser agents. It reads the page on your
-device, replaces PII with tokens like `[PII_NAME_1]`, redacts faces, QR codes and PII in images,
-and sends only that sanitized view to the reasoning backend (Groq by default). The actions that
-come back run locally, where tokens are swapped back to the real values.
+**An on-device privacy firewall for browser agents.** Edward is a browser extension that sits
+between a web page and a remote LLM agent. It reads the page locally, replaces PII with tokens
+like `[PII_NAME_1]`, redacts faces, QR codes and text inside images, and sends only that
+sanitized view to the reasoning backend. The actions that come back run locally, where tokens are
+swapped back to the real values under an egress policy. Raw PII never leaves the device.
 
-The design is in [`docs/SPEC.md`](docs/SPEC.md); progress is in [`docs/MILESTONES.md`](docs/MILESTONES.md).
+Built for **SIH26171** (Smart India Hackathon, ISRO problem statement: *On-device Visual Perception
+for Light-weight Browser Agents*). TypeScript, Manifest V3, Chrome and Firefox.
+
+## Highlights
+
+- **Five on-device detectors in the browser**: BERT-small NER (int8), SCRFD and BlazeFace face
+  detection, Tesseract OCR and zxing QR, run through ONNX Runtime Web, MediaPipe and WASM, on
+  WebGPU or WASM depending on the hardware detected at startup.
+- **Bounded concurrency**: a shared worker pool for vision/OCR and a micro-batcher for NER that
+  groups texts of similar length into one batch, with one batch in flight at a time
+  ([`src/core/pool.ts`](src/core/pool.ts)).
+- **Measured, not assumed**: per-op p50/p95 latency harness (WASM vs WebGPU), a face-recall
+  benchmark and an 11-site real-world run, each writing its own table into `docs/`.
+- **Fail-closed privacy**: secret fields (passwords, OTP, CVV) are never read, ambiguous spans are
+  redacted, model workers cannot reach the network, and logs hold metrics only.
+- **Swappable parts**: models are chosen by capability (face, OCR, NER, QR) and backends by
+  registry (Groq, OpenRouter, any OpenAI-compatible server, or a custom server over a versioned
+  wire protocol), with no changes to the rest of the code.
+- **600+ unit tests** (Vitest) and Playwright end-to-end tests that drive the real extension
+  and re-OCR every outgoing image to check for leaks.
+
+## Results
+
+Dev laptop: i5-10210U, MX230, Fedora, Chrome. Full tables: [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md),
+[`docs/REAL_SITES.md`](docs/REAL_SITES.md), [`docs/SLIDE_NUMBERS.md`](docs/SLIDE_NUMBERS.md).
+
+| What | Result |
+|---|---|
+| Synthetic PII canaries leaked (21 canaries, 15 pages, text and images) | 0 (one public support email kept by design) |
+| PII leak candidates on 11 real sites (regex re-scan of everything sent) | 0 |
+| Observation time on real sites (Wikipedia, Flipkart, gov.in, GitHub, …) | 1.2–8.8 s, down from 28–95 s or timeouts |
+| Face recall, 18 faces from 160 px to 20 px | SCRFD 18/18, BlazeFace 3/18 |
+| NER micro-batch, WASM vs WebGPU (p50) | 57 ms vs 218 ms |
+| SCRFD face detection, WASM vs WebGPU | 772 ms vs 132 ms |
+
+Two findings that shaped the design:
+
+1. **The GPU is not always faster.** On a small laptop GPU, WebGPU was slower than WASM for the
+   small NER model, so NER runs on WASM; the GPU path is kept for SCRFD, where it is about 6x
+   faster.
+2. **Real pages broke the first design.** NER ran on every text unit (385 batches on one
+   Wikipedia article). A text budget applied *before* sanitization, length-grouped NER batches
+   and memoized DOM checks brought real pages from 28–95 s to under 9 s; Phase A on that
+   Wikipedia page went from 4.7 s to 1.1 s.
+
+## Architecture
+
+```mermaid
+flowchart LR
+  P[Web page] --> CS[Content script<br/>DOM skeleton, text budget,<br/>secret fields skipped]
+  CS --> CH[Compute host<br/>offscreen document / background page]
+  CH --> T[Text: regex + NER<br/>micro-batcher]
+  CH --> I[Images: face, OCR, QR<br/>worker pool, redaction, cache]
+  T --> A[Assembler<br/>sanitized observation]
+  I --> A
+  A -->|only network egress| B[(Reasoning backend<br/>Groq / OpenRouter / custom)]
+  B -->|actions with tokens| X[Executor<br/>tokens resolved locally,<br/>egress policy]
+  X --> P
+```
+
+The full design, with every deviation recorded, is in [`docs/SPEC.md`](docs/SPEC.md); the build
+log, milestone by milestone, is in [`docs/MILESTONES.md`](docs/MILESTONES.md).
 
 ## Setup
 
